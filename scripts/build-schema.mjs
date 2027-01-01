@@ -118,6 +118,7 @@ const schema = {
               uses: { type: 'integer', minimum: 1 },
               split: { const: true },
               condition: TEXT,
+              paid_stay: { const: true },
             },
           },
         },
@@ -153,6 +154,9 @@ const schema = {
         occasion_fit: { $ref: '#/$defs/occasionFit' },
         terms: { $ref: '#/$defs/terms' },
         locations: { type: 'array', items: { $ref: '#/$defs/location' } },
+        // Only on an entry that was NOT read on Amex's pages at `generated_at`.
+        checked_on: ISO_DATE,
+        check_note: TEXT,
         source: { type: 'string', pattern: '^https://[^\\s]+$' },
       },
       allOf: [
@@ -206,6 +210,7 @@ const schema = {
             min_occasion_fit: SCORE,
             max_min_spend: MONEY,
             has_expiry: { const: true },
+            expires_within_days: { type: 'integer', minimum: 1 },
           },
         },
       },

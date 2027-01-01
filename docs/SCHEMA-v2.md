@@ -22,8 +22,7 @@ This document explains the shape and the reasoning behind it.
 | --- | --- | --- |
 | `schema_version` | `2` | The loader refuses anything else. |
 | `generated_at` | `YYYY-MM-DD` | The date the data was last verified. |
-| `next_refresh` | `YYYY-MM-DD` | `generated_at + refresh_days`; the validator enforces it. |
-| `refresh_days` | integer | 14. |
+| `next_refresh`, `refresh_days` | optional | Not used since 1 January 2027. The page shows only when it was last checked. |
 | `card` | object | `{ name, annual_fee_sgd }`. |
 | `scoring` | object | `weights` (must sum to 1), plus the `formula` and `occasion_note` prose. |
 | `taxonomy` | object | See below. |
@@ -88,8 +87,11 @@ Keys always appear in this order, and every optional one is omitted when empty:
     "advance": "Varies 0–2 days by outlet",
     "condition": "Booking Required",    // short friction label, used by the break-even list
     "third_party_barred": true,
-    "expires": "2026-08-31"             // promos only
+    "expires": "2026-08-31"             // last day, in Singapore. The row hides itself the day after
   },
+
+  "checked_on": "2026-08-15",           // only if NOT read on Amex's pages at generated_at
+  "check_note": "…",                    // a fact from elsewhere, naming the source
 
   "locations": [{ "name": "…", "lat": 1.3039, "lng": 103.8318, "address": "…" }],
   "source": "https://www.americanexpress.com/…"
