@@ -47,7 +47,10 @@ const ok = (cond, msg) => { if (!cond) failures.push(msg); };
 
 const data = JSON.parse(await readFile(join(SITE, 'benefits-data.json'), 'utf8'));
 const core = await import(new URL('../site/guide-core.js', import.meta.url));
-const hydrated = core.hydrate(data);
+// Every context below runs on the day the data was checked, so this gate gives
+// the same answer next month. Later dates are driven separately at the end.
+const NOW = new Date(`${data.generated_at}T12:00:00+08:00`);
+const hydrated = core.hydrate(data, data.generated_at);
 const benefits = hydrated.benefits;
 const venues = hydrated.venues;
 const diningVenues = venues.filter((e) => e.category === 'dining').length;
@@ -55,8 +58,10 @@ const diningVenues = venues.filter((e) => e.category === 'dining').length;
 const filtering = data.scenarios.filter((s) => !s.view);
 const fee = data.card.annual_fee_sgd;
 
-const browser = await chromium.launch();
+const browser = await chromium.launch(process.env.PW_EXECUTABLE
+  ? { executablePath: process.env.PW_EXECUTABLE, args: (process.env.PW_ARGS || '').split(' ').filter(Boolean) } : {});
 const ctx = await browser.newContext({ viewport: { width: 1280, height: 1100 }, reducedMotion: 'reduce' });
+await ctx.clock.setFixedTime(NOW);
 const page = await ctx.newPage();
 
 const OPTIONAL = /basemaps\.cartocdn|fonts\.(googleapis|gstatic)|cdnjs\.cloudflare/;
@@ -81,7 +86,8 @@ await page.waitForSelector('.scen');
 
 // ─────────────────────────────────────────────────────────── masthead + shell
 ok((await page.locator('.mast__name').innerText()).includes('AMEX PLATINUM'), 'masthead name missing');
-ok(/verified /i.test(await text('#mast-sub')), 'masthead verification line missing');
+ok(/last checked /i.test(await text('#mast-sub')), 'masthead last checked line missing');
+ok(!/next refresh|every \d+ days/i.test(await text('.ftr')), 'the footer should not promise a refresh date');
 
 // Exactly one node per tab. The phone bottom bar is the same nav moved by CSS,
 // not a second copy: duplicating it would make every strict-mode tab selector
@@ -121,10 +127,9 @@ const urgentRows = await page.locator('.urg__row').count();
 ok(urgentRows === [urgent.expiring, urgent.unclaimed].filter(Boolean).length, 'urgent two row count wrong');
 if (urgent.expiring) {
   ok((await page.locator('.urg__txt').first().innerText()).toLowerCase().includes('end soon'), 'expiring row copy missing');
-  // The window is 90 days, deliberately narrower than the "Ending soon"
-  // scenario, so these two counts should NOT agree.
+  // Both use the same 90 days, so the row and the list it opens agree.
   const scenCount = core.runScenario(hydrated, data.scenarios.find((s) => s.key === 'ending-soon')).length;
-  ok(urgent.expiring.count <= scenCount, 'the 90 day window should never exceed the full scenario');
+  ok(urgent.expiring.count === scenCount, 'the urgent row and the Ending soon scenario should agree');
 }
 
 // ─────────────────────────────────────────────────────────────── scenarios
@@ -350,6 +355,7 @@ ok(panelInk.length > 0, 'the ink panel lost its text colour in this theme');
 
 // ──────────────────────────────────────────────────────────── phone viewport
 const phone = await browser.newContext({ viewport: { width: 390, height: 844 }, reducedMotion: 'reduce' });
+await phone.clock.setFixedTime(NOW);
 const p2 = await phone.newPage();
 const phoneErrors = [];
 p2.on('pageerror', (e) => phoneErrors.push(String(e)));
@@ -418,6 +424,7 @@ if (pinFill) {
 // ───────────────────────────────────────────────────────────────────── motion
 // The count-up must exist when motion is allowed, and must not when it is not.
 const motion = await browser.newContext({ viewport: { width: 1280, height: 1100 }, reducedMotion: 'no-preference' });
+await motion.clock.setFixedTime(NOW);
 const p3 = await motion.newPage();
 await p3.goto(base, { waitUntil: 'domcontentloaded' });
 await p3.waitForSelector('.scen');
@@ -427,6 +434,70 @@ const late = await p3.locator('#hero-num').innerText();
 ok(late === core.fmtMoney(pb.totalSgd), `the numeral should settle on ${core.fmtMoney(pb.totalSgd)}, got ${late}`);
 ok(early !== late || early === core.fmtMoney(pb.totalSgd), 'count-up produced no intermediate frame');
 await motion.close();
+
+// ─────────────────────────────────────────── perks leave when they end
+// Same file, different days. Dates are Singapore's, so the day is checked either
+// side of midnight there while the browser itself sits in another timezone.
+async function on(iso, log = {}) {
+  const c = await browser.newContext({ viewport: { width: 390, height: 844 }, reducedMotion: 'reduce', timezoneId: 'America/New_York' });
+  await c.clock.setFixedTime(new Date(iso));
+  await c.addInitScript((l) => { if (!localStorage.getItem('pbg-log-v1')) localStorage.setItem('pbg-log-v1', JSON.stringify(l)); }, log);
+  const pg = await c.newPage();
+  pg.on('pageerror', (e) => consoleErrors.push(`${iso}: ${e}`));
+  await pg.goto(base, { waitUntil: 'networkidle' });
+  await pg.waitForSelector('.scen');
+  await pg.locator('#led-more').click();
+  const names = await pg.locator('#effgroups .li__name').allInnerTexts();
+  return { c, pg, names, t: (sel) => pg.locator(sel).first().innerText() };
+}
+const dated = data.entries.filter((e) => e.terms?.expires);
+const gone = dated.filter((e) => e.terms.expires < data.generated_at);
+ok(gone.length > 0, 'expected some ended perks in the file to test against');
+const shownNames = new Set(hydrated.entries.map((e) => e.name));
+ok(gone.every((e) => !shownNames.has(e.name)), 'an ended perk is still listed');
+
+const spa = data.entries.find((e) => e.id === 'platinum-spa-benefit');
+const last = await on(`${spa.terms.expires}T23:30:00+08:00`);
+ok(last.names.includes(spa.name), 'a perk should still show on its last day in Singapore');
+await last.c.close();
+const after = await on(new Date(Date.parse(`${spa.terms.expires}T23:59:59+08:00`) + 60000).toISOString());
+ok(!after.names.includes(spa.name), 'a perk should be gone the minute after its last day in Singapore');
+ok(after.names.length === last.names.length - 1, 'exactly one perk should have left overnight');
+await after.c.close();
+
+// What somebody logged before a perk ended stays in their total.
+const wine = data.entries.find((e) => e.id === 'platinum-wine-credit');
+const old = await on(NOW.toISOString(), { [wine.id]: 1, 'global-dining-credit': 1 });
+ok(!old.names.includes(wine.name), 'the ended wine credit is still in the ledger');
+await old.pg.locator('.tab[data-view="year"]').click();
+ok(await old.t('.tally__num') === core.fmtMoney(wine.economics.gross_value_sgd + 200), 'a use logged before a perk ended should still count');
+ok((await old.t('#ended-log')).includes(wine.name), 'the ended perk should be listed as ended, still counted');
+ok(await old.pg.locator('#ended-log button[data-delta="1"]').isDisabled(), 'an ended perk should not take new uses');
+await old.pg.locator('[data-act="log-anything"]').click();
+ok(!(await old.t('#log-all')).includes(wine.name), 'an ended perk should not be offered for logging');
+await old.pg.locator('#ended-log button[data-delta="-1"]').click();
+ok(await old.pg.locator('#ended-log').count() === 0 && await old.t('.tally__num') === core.fmtMoney(200), 'a use on an ended perk should be removable');
+await old.c.close();
+
+// A year on with nobody touching the file: the plan shrinks honestly.
+const later = await on('2028-01-02T04:00:00Z');
+const laterData = core.hydrate(data, '2028-01-02');
+const laterPlan = core.paybackView(laterData);
+ok(laterPlan.totalSgd < pb.totalSgd, 'the plan should shrink once its credits end');
+ok(await later.t('#hero-num') === core.fmtMoney(laterPlan.totalSgd), 'the headline should follow the perks that are left');
+ok(later.names.length === laterData.benefits.length, 'the ledger should follow the perks that are left');
+await later.pg.locator('.tab[data-view="year"]').click();
+ok(await later.pg.locator('#view-year .li').count() === core.planProgress(laterData, {}).length, 'the plan should drop its ended steps');
+await later.pg.locator('.tab[data-view="places"]').click();
+ok((await later.t('#places-count')).startsWith(String(laterData.venues.filter((e) => e.category === 'dining').length)), 'venues should leave with the benefit they spend');
+await later.c.close();
+
+// ───────────────────────────────────────────────── rows nobody reread say so
+await page.goto(base, { waitUntil: 'networkidle' });
+await page.locator('#led-more').click();
+const staleBenefits = benefits.filter((e) => e.checked_on).length;
+ok(staleBenefits > 0 && await page.locator('#effgroups .li__stale').count() === staleBenefits, 'every benefit not rechecked should say so in the list');
+ok(await page.locator('#effgroups .li__stale').first().isVisible(), 'the last checked mark should be visible on a computer too');
 
 // ────────────────────────────────────────────────────────────────────── done
 ok(consoleErrors.length === 0, `console/page errors:\n      ${consoleErrors.join('\n      ')}`);

@@ -32,7 +32,7 @@ const check = (cond, where, msg) => { if (!cond) fail(where, msg); };
 const ENTRY_KEY_ORDER = [
   'id', 'name', 'kind', 'parent', 'category', 'section', 'subcategory', 'value_type',
   'effort', 'summary', 'details', 'value_phrase', 'venue', 'economics', 'scores',
-  'occasion_fit', 'terms', 'locations', 'source',
+  'occasion_fit', 'terms', 'locations', 'checked_on', 'check_note', 'source',
 ];
 // The value column shows one thing per row. A phrase is what an unpriced row
 // shows instead of a figure, so a row carrying both would be authoring a
@@ -187,6 +187,7 @@ check(entries.length > 0, 'entries', 'no entries');
 const seenIds = new Set();
 const seenNames = new Map();
 let outOfOrder = 0;
+let ended = 0;
 
 entries.forEach((e, i) => {
   const at = `entries[${i}] ${e.id || '(no id)'}`;
@@ -317,8 +318,19 @@ entries.forEach((e, i) => {
   if (t.expires != null) {
     check(isDate(t.expires), at, 'terms.expires must be YYYY-MM-DD');
     if (isDate(t.expires) && isDate(data.generated_at) && t.expires < data.generated_at) {
-      warn(at, `expired on ${t.expires} — drop it or extend the date`);
+      ended += 1; // kept on purpose: hidden by the page, still counted in a visitor's log
     }
+  }
+
+  // freshness: absent means "read on Amex's pages at generated_at"
+  if (e.checked_on != null) {
+    check(isDate(e.checked_on), at, 'checked_on must be YYYY-MM-DD');
+    check(e.checked_on < data.generated_at, at, 'checked_on is for entries last read before generated_at, omit it otherwise');
+  }
+  if (e.check_note != null) check(!DASH.test(e.check_note), at, 'check_note contains a dash');
+  // A date that only exists in prose cannot take the row off the page.
+  if (/\b(through|until|by) 31 Dec(ember)? 20\d\d/i.test(`${e.summary || ''} ${e.details || ''}`) && t.expires == null) {
+    fail(at, 'the text gives an end date but terms.expires is not set, so the row would never leave the page');
   }
 
   // locations
@@ -346,7 +358,8 @@ const byId = new Map(entries.map((e) => [e.id, e]));
 // defaults (inherited subcategories, tier_group fallbacks) apply identically.
 let hydrated = null;
 try {
-  hydrated = hydrate(data);
+  // As of the day it was checked, so this gate gives the same answer next month.
+  hydrated = hydrate(data, data.generated_at);
 } catch (err) {
   fail('scenarios', `could not hydrate the file to check scenarios: ${err.message}`);
 }
@@ -386,7 +399,7 @@ scenarios.forEach((s, i) => {
   const f = s.filter;
   for (const k of Object.keys(f)) {
     check(['kind', 'section', 'sections', 'value_type', 'value_types', 'effort', 'tier_groups',
-      'occasion', 'min_occasion_fit', 'max_min_spend', 'has_expiry', 'subcategories'].includes(k),
+      'occasion', 'min_occasion_fit', 'max_min_spend', 'has_expiry', 'expires_within_days', 'subcategories'].includes(k),
     at, `unknown filter "${k}"`);
   }
   if (f.kind) check(KIND_KEYS.includes(f.kind), at, `unknown kind "${f.kind}"`);
@@ -413,6 +426,7 @@ steps.forEach((step, i) => {
   const at = `payback_path.steps[${i}] ${step.ref}`;
   const e = byId.get(step.ref);
   if (!e) { fail(at, `ref does not match any entry id`); return; }
+  check(!(e.terms?.expires < data.generated_at), at, 'this benefit has ended, take it out of the plan');
   const uses = step.uses ?? 1;
   check(Number.isInteger(uses) && uses >= 1, at, 'uses must be a positive integer');
   if (step.split != null) check(step.split === true, at, 'split, when present, must be true');
@@ -442,4 +456,4 @@ if (errors.length) {
   for (const line of errors) console.error(`  - ${line}`);
   process.exit(1);
 }
-console.log(`✓ ${rel}: ${entries.length} entries, ${steps.length} payback steps, ${warnings.length} warning(s) — safe to publish`);
+console.log(`✓ ${rel}: ${entries.length} entries, ${steps.length} payback steps, ${ended} ended and hidden, ${warnings.length} warning(s) — safe to publish`);

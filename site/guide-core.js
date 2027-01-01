@@ -74,6 +74,9 @@ export const fmtMoney = (n) =>
   n == null ? '—' : `S$${Number(n).toLocaleString('en-SG', { maximumFractionDigits: 0 })}`;
 export const fmtDate = (iso) =>
   new Date(`${iso}T00:00:00`).toLocaleDateString('en-SG', { day: 'numeric', month: 'short', year: 'numeric' });
+/** Today's date in Singapore, whatever clock the visitor is on. */
+export const todaySG = (now = new Date()) =>
+  new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Singapore', year: 'numeric', month: '2-digit', day: '2-digit' }).format(now);
 // Rates are whole numbers except where a venue really is on a half point
 // (SKAI Bar is 12.5%), and "12.5%" is the true figure where "13%" is not.
 export const fmtPct = (n) => (n == null ? '' : String(Number(n.toFixed(1))));
@@ -134,6 +137,8 @@ function flatten(e, tax, weights) {
     condition: t.condition || null,
     third_party_barred: t.third_party_barred ?? null,
     expires: t.expires || null,
+    checked_on: e.checked_on || null,
+    check_note: e.check_note || null,
 
     value_score: e.scores?.value ?? null,
     accessibility_score: e.scores?.accessibility ?? null,
@@ -146,7 +151,12 @@ function flatten(e, tax, weights) {
   };
 }
 
-export function hydrate(raw) {
+// A perk leaves the page by itself the day after its `expires` date, and a venue
+// leaves with the benefit it spends. Everything downstream (lists, counts,
+// scenarios, the break-even path, what can be logged) reads `entries`, so
+// filtering here is enough. `byId` keeps the ended rows, because a use somebody
+// logged while a perk was live is money they really got back.
+export function hydrate(raw, asOf = todaySG()) {
   const tax = {
     ...raw.taxonomy,
     sectionByKey: Object.fromEntries(raw.taxonomy.sections.map((s) => [s.key, s])),
@@ -155,14 +165,22 @@ export function hydrate(raw) {
     categoryByKey: Object.fromEntries(raw.taxonomy.categories.map((c) => [c.key, c])),
   };
   const weights = raw.scoring.weights;
-  const entries = raw.entries.map((e) => {
+  const every = raw.entries.map((e) => {
     const f = flatten(e, tax, weights);
     f.gist = gist(f);
     // v1 searched name + venue_group + cuisine + subcategory; unchanged.
     f.search = [f.name, f.venue_group, f.cuisine, f.subcategory].filter(Boolean).join(' ').toLowerCase();
     return f;
   });
-  const byId = new Map(entries.map((e) => [e.id, e]));
+  const byId = new Map(every.map((e) => [e.id, e]));
+  const past = (e) => e != null && e.expires != null && e.expires < asOf;
+  for (const e of every) {
+    const p = e.parent ? byId.get(e.parent) : null;
+    e.ended = past(e) || past(p);
+    e.endedOn = past(e) ? e.expires : past(p) ? p.expires : null;
+  }
+  const entries = every.filter((e) => !e.ended);
+  const ended = every.filter((e) => e.ended);
   // Each parent carries its venues, so a benefit card can say "26 restaurants,
   // up to 50% off" without the page counting anything itself.
   const children = new Map();
@@ -175,21 +193,25 @@ export function hydrate(raw) {
     e.children = children.get(e.id) || [];
     e.childCount = e.children.length;
   }
-  return { ...raw, tax, entries, byId, benefits: entries.filter((e) => e.kind === 'benefit'), venues: entries.filter((e) => e.kind === 'venue') };
+  return { ...raw, asOf, tax, entries, ended, byId, benefits: entries.filter((e) => e.kind === 'benefit'), venues: entries.filter((e) => e.kind === 'venue') };
 }
 
-export async function loadData(url = './benefits-data.json') {
+export async function loadRaw(url = './benefits-data.json') {
   const res = await fetch(url);
   if (!res.ok) throw new Error(`benefits-data.json: HTTP ${res.status}`);
   const raw = await res.json();
   if (raw.schema_version !== 2) throw new Error(`unsupported schema_version ${raw.schema_version}`);
-  return hydrate(raw);
+  return raw;
 }
+
+export const loadData = async (url) => hydrate(await loadRaw(url));
 
 // ─────────────────────────────────────────────────────────────── scenarios
 // A scenario is a saved filter plus a sentence. Every predicate here maps to
 // one key in `scenarios[].filter`; the validator rejects any other key, and
 // rejects a filter that matches nothing.
+const daysUntil = (fromISO, toISO) => Math.round((Date.parse(toISO) - Date.parse(fromISO)) / 86400000);
+
 const PREDICATES = {
   kind: (e, v) => e.kind === v,
   effort: (e, v) => e.effort === v,
@@ -200,6 +222,7 @@ const PREDICATES = {
   tier_groups: (e, v) => v.includes(e.tier_group),
   subcategories: (e, v) => v.includes(e.subcategory),
   has_expiry: (e, v) => (v ? !!e.expires : !e.expires),
+  expires_within_days: (e, v, f, asOf) => e.expires != null && daysUntil(asOf, e.expires) <= v,
   occasion: (e, v) => e.occasion_fit[v] != null,
   min_occasion_fit: (e, v, f) => e.occasion_fit[f.occasion] >= v,
   max_min_spend: (e, v) => e.min_spend_sgd != null && e.min_spend_sgd <= v,
@@ -220,7 +243,7 @@ export function runScenario(data, scenario) {
   if (!scenario?.filter) return [];
   const f = scenario.filter;
   const rows = data.entries.filter((e) =>
-    Object.entries(f).every(([k, v]) => PREDICATES[k]?.(e, v, f) ?? true));
+    Object.entries(f).every(([k, v]) => PREDICATES[k]?.(e, v, f, data.asOf) ?? true));
   const sorter = (SCENARIO_SORTS[scenario.sort] || SCENARIO_SORTS.composite_desc)(f);
   return rows.sort(sorter);
 }
@@ -237,13 +260,14 @@ export const canLog = (e) => e.gross_value_sgd != null && e.gross_value_sgd > 0;
 
 /** Uses left before the entry hits its annual cap. Infinity when uncapped. */
 export function usesLeft(entry, log) {
-  if (!canLog(entry)) return 0;
+  if (!canLog(entry) || entry.ended) return 0;
   const used = log[entry.id] || 0;
   return entry.annual_cap == null ? Infinity : Math.max(0, entry.annual_cap - used);
 }
 
 export function logUse(log, entry, delta = 1) {
   const used = log[entry.id] || 0;
+  if (entry.ended && delta > 0) return log; // can be corrected down, not added to
   const cap = entry.annual_cap ?? Infinity;
   const next = Math.max(0, Math.min(cap, used + delta));
   const out = { ...log };
@@ -339,9 +363,11 @@ export function cardYear(sinceISO, today = new Date()) {
 // written down, so the copy cannot go stale against the data.
 
 export const EXPIRY_WINDOW_DAYS = 90;
+// The same Singapore day that decided which perks have ended, so the two agree.
+const dayOf = (data) => new Date(`${data.asOf}T00:00:00`);
 
 /** Entries whose `expires` falls inside the window, soonest first. */
-export function expiringSoon(data, today = new Date(), days = EXPIRY_WINDOW_DAYS) {
+export function expiringSoon(data, today = dayOf(data), days = EXPIRY_WINDOW_DAYS) {
   return data.entries
     .filter((e) => e.expires)
     .map((e) => ({ entry: e, days: dayDiff(today, new Date(`${e.expires}T00:00:00`)) }))
@@ -379,7 +405,7 @@ export function numWord(n, { lower = false } = {}) {
  * it so Home can drop it rather than print "No benefits end soon", which is
  * true but not worth a row.
  */
-export function urgentTwo(data, log = {}, today = new Date()) {
+export function urgentTwo(data, log = {}, today = dayOf(data)) {
   const soon = expiringSoon(data, today);
   const month = String(today.getFullYear()) + '-' + String(today.getMonth() + 1).padStart(2, '0');
   const thisMonth = soon.filter((r) => r.entry.expires.startsWith(month)).length;
@@ -416,7 +442,7 @@ export function planProgress(data, log = {}) {
   const remaining = { ...log };
   return data.payback_path.steps.map((step, i) => {
     const entry = data.byId.get(step.ref);
-    if (!entry) return null;
+    if (!entry || entry.ended) return null;
     const required = step.uses || 1;
     const available = remaining[step.ref] || 0;
     const used = Math.min(available, required);
@@ -433,8 +459,9 @@ export function planProgress(data, log = {}) {
       valueSgd: unit * required,
       loggedSgd: unit * used,
       condition: step.condition || entry.condition || entry.summary || '',
+      note: step.condition || null,
     };
-  }).filter(Boolean);
+  }).filter(Boolean).map((p, i) => ({ ...p, i }));
 }
 
 // One-line gist for a collapsed row. v2 stores a real `summary`, so this no
@@ -455,9 +482,11 @@ export function gist(e) {
 export function paybackView(data) {
   const fee = data.card.annual_fee_sgd;
   const steps = [];
-  for (const step of data.payback_path.steps) {
+  // An ended benefit drops out of the plan, and every figure below with it.
+  const path = data.payback_path.steps.filter((s) => data.byId.get(s.ref) && !data.byId.get(s.ref).ended);
+  const worth = (list) => list.reduce((n, s) => n + (data.byId.get(s.ref).gross_value_sgd || 0) * (s.uses || 1), 0);
+  for (const step of path) {
     const e = data.byId.get(step.ref);
-    if (!e) continue; // validate.mjs fails the build on a dangling ref
     const uses = step.uses || 1;
     const unit = e.gross_value_sgd ?? 0;
     const condition = step.condition || e.condition || e.summary || '';
@@ -494,15 +523,15 @@ export function paybackView(data) {
   // Distinct benefits, not rows. Table for Two used three times is one benefit
   // used three times; counting rows made the page claim eight benefits when
   // the path only ever draws on six.
-  const benefitCount = new Set(data.payback_path.steps.map((s) => s.ref)).size;
-  const useCount = data.payback_path.steps.reduce((n, s) => n + (s.uses || 1), 0);
+  const benefitCount = new Set(path.map((s) => s.ref)).size;
+  const useCount = path.reduce((n, s) => n + (s.uses || 1), 0);
   // Which of them cost you something to collect, so the sentence can name them
   // rather than hard-coding a number that goes stale when the path is re-cut.
-  const paidSteps = data.payback_path.steps.filter((s) => (data.byId.get(s.ref)?.min_spend_sgd || 0) > 0);
+  const paidSteps = path.filter((s) => (data.byId.get(s.ref)?.min_spend_sgd || 0) > 0);
   // What you must spend to collect it. Some steps are statement credits that
   // only pay out against a qualifying transaction, so the headline figure is
   // not free money and should never be presented as if it were.
-  const outlay = data.payback_path.steps.reduce((sum, s) => {
+  const outlay = path.reduce((sum, s) => {
     const e = data.byId.get(s.ref);
     return sum + (e?.min_spend_sgd || 0) * (s.uses || 1);
   }, 0);
@@ -514,7 +543,12 @@ export function paybackView(data) {
     useCount,
     paidCount: paidSteps.length,
     outlaySgd: outlay,
-    freeValueSgd: data.payback_path.steps.reduce((sum, s) => {
+    // The same plan for somebody who takes no paid hotel stays. Those steps have
+    // no minimum spend but they do need a stay you pay for, so the page says
+    // what is left without them instead of calling the whole total free.
+    paidStaySgd: worth(path.filter((s) => s.paid_stay)),
+    withoutPaidStaysSgd: worth(path.filter((s) => !s.paid_stay)),
+    freeValueSgd: path.reduce((sum, s) => {
       const e = data.byId.get(s.ref);
       return e && !e.min_spend_sgd ? sum + (e.gross_value_sgd || 0) * (s.uses || 1) : sum;
     }, 0),

@@ -5,8 +5,8 @@ Singapore. A static page over a single JSON file.
 
 You land on **eight scenarios** — date night, enrol and forget, ending soon,
 flying somewhere — because most people do not know what they are looking for.
-Underneath, the 121 rows are split into the **42 benefits** your card actually
-gives you and the **79 places** to spend them, grouped by what you have to do:
+Underneath, the 121 live rows are split into the **39 benefits** your card actually
+gives you and the **82 places** to spend them (1 January 2027), grouped by what you have to do:
 **claim** it once, **book** it each time, or you already **have** it.
 
 Not affiliated with or endorsed by American Express.
@@ -39,7 +39,7 @@ data/
   id-map.v1-v2.json       old id → new id
 docs/
   SCHEMA-v2.md        the schema and why it is shaped this way
-  REFRESH.md          the 14-day refresh checklist
+  REFRESH.md          the refresh checklist
   UI-CHANGES.md       what changed on the page side
 ```
 
@@ -59,9 +59,19 @@ from `entries` on a refresh. Full detail in [docs/SCHEMA-v2.md](docs/SCHEMA-v2.m
 
 ## Refreshing the data
 
-Every 14 days. Edit `site/benefits-data.json`, roll the dates, run
+The page shows one date, when it was last checked, and promises no next one.
+Edit `site/benefits-data.json`, roll that date, run
 `npm run validate`, eyeball the three views. Step by step in
 [docs/REFRESH.md](docs/REFRESH.md).
+
+## Perks that end, and rows nobody reread
+
+- A row with `terms.expires` leaves the page by itself the day after that date in
+  Singapore, and so do the venues under it. Every count, scenario and total
+  follows. The row stays in the file, so a use a visitor logged while it was live
+  still counts in Your year, under "Ended, still counted".
+- A row with `checked_on` was **not** read on Amex's pages at the last check. The
+  page shows that older date on the row. Remove the field once it has been reread.
 
 ## Tests
 

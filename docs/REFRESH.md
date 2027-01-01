@@ -1,6 +1,6 @@
-# Biweekly refresh checklist
+# Refresh checklist
 
-The cycle is 14 days. `site/benefits-data.json` is the only file you edit.
+The page promises no next date. `site/benefits-data.json` is the only file you edit.
 
 ## 1. Edit the data
 
@@ -36,20 +36,23 @@ in this repo, or add to any editor:
 3. Copy the changed block into `benefits-data.json`'s `taxonomy`. The validator
    compares the two and fails if they disagree.
 
-**Retiring a benefit** — delete the entry, then check nothing in
-`payback_path.steps` still references its id (the validator will tell you).
+**Retiring a benefit**: do not delete it. Set `terms.expires` to its last day.
+The page hides it, and every total drops it, from the next day in Singapore. The
+row has to stay in the file because a visitor may have logged a use of it, and
+that money still counts in Your year. If it was in `payback_path.steps`, take the
+step out (the validator will tell you).
+
+**A row you could not reread on Amex's pages**: set `checked_on` to the date it
+was last read there, and the page says so on the row. Use `check_note` for a fact
+that came from somewhere other than Amex, and name the source in it. Remove both
+once the row has been read on Amex's own page.
 
 ## 2. Roll the dates
 
-`generated_at` is the day you did the work. `next_refresh` is when the file is
-next due, and the validator now treats the cycle as a **ceiling rather than an
-equation**: after `generated_at`, and no more than `refresh_days` later. An
-off-cycle pass, refreshing early because the page is being worked on, therefore
-keeps the scheduled date instead of pushing it back by however many days it ran
-early. The 15 Aug 2026 pass is the example: generated 15 Aug, still due 25 Aug.
-
-* `generated_at` → today.
-* `next_refresh` → `generated_at` + 14 days. The validator enforces the arithmetic.
+`generated_at` is the day you did the work, and the page shows it as "last
+checked". `next_refresh` and `refresh_days` were dropped on 1 January 2027: the
+page promised 25 August 2026, nobody ran it, and the promise stayed up for four
+months. The validator still accepts them if a schedule exists one day.
 
 ## 3. Validate
 
@@ -75,7 +78,6 @@ Warnings worth reading rather than ignoring:
 
 | Warning | What to do |
 | --- | --- |
-| `expired on YYYY-MM-DD` | The promo is over — delete the entry or extend `terms.expires`. |
 | `bookable dining discount with no locations` | It will never appear on the map. Add `locations` or accept it. |
 | `N uses exceeds the entry's annual_cap` | The break-even path claims more uses than the benefit allows. |
 | `payback totals S$X but the annual fee is S$Y` | The path no longer clears the fee; the view will say so. |
